@@ -54,12 +54,13 @@ import numpy as np
 import soundfile as sf
 from numpy.typing import NDArray
 
-from . import gap
+from . import clicks, gap, nasals
 from .audio import FRAME_RATE, Array, at_level, load
 from .bands import EDGES, kinds, measures
 from .encoder import LEAD, ids_in, pick_device, split_in
 from .paths import ROOT
 from .room import recorded
+from scipy.signal import resample_poly
 
 SR: int = gap.SR
 LEVEL: float = -26.0
@@ -69,6 +70,17 @@ TOP: float = 8000.0
 # the bands the common curve is printed over (Hz)
 CURVE: tuple[tuple[float, float], ...] = ((0, 500), (500, 1000), (1000, 2500), (2500, 3500), (3500, 4750), (4750, 7000), (7000, 8000))
 SEXES: tuple[str, ...] = ("F", "M")
+# `heard_error` weights (same as `pmvc.form`)
+LOUD: float = 0.6
+FAINT: float = 0.02
+
+
+def heard_error(real: Array, lack: Array) -> float:
+    """The envelope's error counted by loudness (dB rms, identical to `pmvc.form.heard_error`)."""
+    w = 10.0 ** (LOUD * (real - real.max(axis=1, keepdims=True)) / 20.0) + FAINT
+    w = w / w.sum(axis=1, keepdims=True)
+    d = lack - (w * lack).sum(axis=1, keepdims=True)
+    return float(np.sqrt((w * d**2).sum(axis=1).mean()))
 
 
 def clip(d: Path, variant: str, uid: str) -> Array:
@@ -103,6 +115,25 @@ def vowel_rows(x: Array, y: Array, pitch: float, kind: NDArray[np.str_], f0: Arr
             vowels.append(phones[j])
             at.append(j)
     return np.array(rows).reshape(-1, len(bands)), vowels, at
+
+
+def shape_pair(x: Array, y: Array, pitch: float, kind: NDArray[np.str_], f0: Array, phones: list[str]) -> tuple[Array, Array, list[str]]:
+    """Like `shape_rows`, also returning the recording's own vowel envelope in bands (dB) for `heard_error`."""
+    cut = round(min(gap.CUT_MAX, gap.CUT_SHARE / pitch) * SR)
+    ex, ey = gap.envelope(np.abs(gap.spectrum(x)), cut), gap.envelope(np.abs(gap.spectrum(y)), cut)
+    hz = np.fft.rfftfreq(gap.FFT, 1 / SR)
+    bands = [(hz >= lo) & (hz < lo + STEP) for lo in np.arange(0.0, TOP, STEP)]
+    rows, reals, vowels = [], [], []
+    scale = 20.0 / np.log(10.0)
+    for j in range(min(len(kind), len(f0), len(phones))):
+        k = round(j / FRAME_RATE * SR / gap.HOP)
+        if kind[j] == "v" and f0[j] > 60 and k < len(ex):
+            diff = (ex[k] - ey[k]) * scale
+            r_db = ex[k] * scale
+            rows.append([diff[b].mean() for b in bands])
+            reals.append([r_db[b].mean() for b in bands])
+            vowels.append(phones[j])
+    return np.array(rows).reshape(-1, len(bands)), np.array(reals).reshape(-1, len(bands)), vowels
 
 
 def shape_rows(x: Array, y: Array, pitch: float, kind: NDArray[np.str_], f0: Array, phones: list[str]) -> tuple[Array, list[str]]:
@@ -174,10 +205,12 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         work = a.keep or Path(tmp)
         paths: dict[tuple[str, str], list[Path]] = {}
-        rows: dict[str, list[tuple[Array, list[str]]]] = {}
+        rows: dict[str, list[tuple[Array, Array, list[str]]]] = {}
         heard: dict[str, list[dict[str, Any] | None]] = {}
+        nasal_rows: dict[str, list[dict[str, float] | None]] = {}
+        click_rows: dict[str, list[dict[str, float] | None]] = {}
 
-        def make(job: tuple[str, dict[str, Any]]) -> tuple[tuple[Array, list[str]] | None, dict[str, Any] | None]:
+        def make(job: tuple[str, dict[str, Any]]) -> tuple[tuple[Array, Array, list[str]] | None, dict[str, Any] | None, dict[str, float] | None, dict[str, float] | None]:
             v, m = job
             y = clip(d, v, m["id"])
             for cond in conditions if v != "real" else ("dry",):
@@ -185,31 +218,68 @@ def main() -> None:
                 p.parent.mkdir(parents=True, exist_ok=True)
                 z = y if cond == "dry" else recorded(y, SR)
                 sf.write(str(p), z * min(1.0, 0.98 / max(float(np.abs(z).max()), 1e-9)), SR, subtype="PCM_16")
+            x_real = clip(d, "real", m["id"]) if v != "real" else y
+            span = tuple(m["span"]) if "span" in m else (0.0, len(y) / SR)
+            ck: dict[str, float] | None = None
+            if len(y) / SR > 0.25 and span[1] - span[0] > 0.15:
+                ck_m = clicks.measure(y, SR, (span[0], span[1]), None if v == "real" else (x_real, SR))
+                ck_e = clicks.extra(y, SR, (span[0], span[1]), None if v == "real" else (x_real, SR))
+                ck = {"clicks": ck_m["clicks"], "oddClicks": ck_m["oddClicks"], "extra4k": ck_e["extra4k"], "closureClicks": ck_e["closureClicks"]}
             if m["id"] not in aligned:
-                return None, None
+                return None, None, None, ck
             kind, f0, phones = vowel_frames(d, m["id"], aligned)
-            row = shape_rows(clip(d, "real", m["id"]), y, pitch[m["speaker"]], kind, f0, phones) if v != "real" else None
-            return row, measures(y, kind, f0)
+            row = shape_pair(x_real, y, pitch[m["speaker"]], kind, f0, phones) if v != "real" else None
+            y16 = resample_poly(y, 2, 3)
+            kn = nasals.kinds(aligned[m["id"]]["p"], aligned[m["id"]]["frames"])
+            return row, measures(y, kind, f0), nasals.measures(y16, kn, f0), ck
 
         with ThreadPoolExecutor(a.jobs) as pool:
             for v in ("real", *variants):
                 done = list(pool.map(make, [(v, m) for m in kept]))
-                rows[v], heard[v] = [r for r, _ in done if r is not None], [h for _, h in done]
+                rows[v] = [r for r, _, _, _ in done if r is not None]
+                heard[v] = [h for _, h, _, _ in done]
+                nasal_rows[v] = [n for _, _, n, _ in done]
+                click_rows[v] = [c for _, _, _, c in done]
                 for cond in conditions if v != "real" else ("dry",):
                     paths[v, cond] = [work / (v if cond == "dry" else f"{v}+room") / f"{m['id']}.wav" for m in kept]
 
-        # the envelope and the harmonics
+        # the envelope, harmonics, nasals, fricatives, and clicks
+        for v in ("real", *variants):
+            ck_valid = [(c, m) for c, m in zip(click_rows[v], kept) if c is not None]
+            if ck_valid:
+                out["variants"][v]["clicks"] = {
+                    s: {k: float(np.nanmean([c[k] for c, m in ck_valid if m["sex"] == s])) for k in ("clicks", "oddClicks", "extra4k", "closureClicks")}
+                    for s in SEXES if any(m["sex"] == s for _, m in ck_valid)
+                }
         in_aligned = [m for m in kept if m["id"] in aligned]
         for v in variants if aligned else ():
             cell = out["variants"][v]
             cell["shape"] = {}
             for s in SEXES:
-                part = [(r, vowels, m) for (r, vowels), m in zip(rows[v], in_aligned) if m["sex"] == s and len(r)]
+                part = [(r, rr, vowels, m) for (r, rr, vowels), m in zip(rows[v], in_aligned) if m["sex"] == s and len(r)]
                 if part:
-                    cell["shape"][s] = shape(np.concatenate([r for r, _, _ in part]), [m["speaker"] for r, _, m in part for _ in range(len(r))], [x for _, vowels, _ in part for x in vowels])
+                    lack_all = np.concatenate([r for r, _, _, _ in part])
+                    real_all = np.concatenate([rr for _, rr, _, _ in part])
+                    sh = shape(lack_all, [m["speaker"] for r, _, _, m in part for _ in range(len(r))], [x for _, _, vowels, _ in part for x in vowels])
+                    sh["heard"] = heard_error(real_all, lack_all)
+                    cell["shape"][s] = sh
             both = [(h, hr, m) for h, hr, m in zip(heard[v], heard["real"], kept) if h is not None and hr is not None]
             cell["harmonic"] = {s: np.round(np.nanmean([np.array(h["harmonic"]) - np.array(hr["harmonic"]) for h, hr, m in both if m["sex"] == s], axis=0), 2).tolist() for s in SEXES}
             cell["h2"] = {s: float(np.mean([h["h2"] - hr["h2"] for h, hr, m in both if m["sex"] == s])) for s in SEXES}
+            # Fricative level diff (overall and >5.5 kHz, bands index 8..11 of EDGES)
+            cell["fricative"] = {
+                s: {
+                    "all": float(np.nanmean([h["fricative"] - hr["fricative"] for h, hr, m in both if m["sex"] == s])),
+                    "hf": float(np.nanmean([np.nanmean(np.array(h["fricatives"][8:]) - np.array(hr["fricatives"][8:])) for h, hr, m in both if m["sex"] == s])),
+                }
+                for s in SEXES
+            }
+            both_n = [(n, nr, m) for n, nr, m in zip(nasal_rows[v], nasal_rows["real"], kept) if n is not None and nr is not None]
+            if both_n:
+                cell["nasals"] = {
+                    s: {k: float(np.nanmean([n[k] - nr[k] for n, nr, m in both_n if m["sex"] == s])) for k in nasals.KEYS}
+                    for s in SEXES
+                }
 
         # who
         if a.enrol:
@@ -282,10 +352,24 @@ def main() -> None:
         print(line)
     if aligned:
         print("\nthe envelope in the vowels, recording minus render (dB)")
-        print(f"{'':12s}{'rms':>6s}{'common':>8s}{'speaker':>8s}{'vowel':>7s}{'both':>6s}{'rest':>6s}   the common curve over " + " ".join(f"{lo / 1000:g}-{hi / 1000:g}k" for lo, hi in CURVE))
+        print(f"{'':12s}{'heard':>6s}{'rms':>6s}{'common':>8s}{'speaker':>8s}{'vowel':>7s}{'both':>6s}{'rest':>6s}   the common curve over " + " ".join(f"{lo / 1000:g}-{hi / 1000:g}k" for lo, hi in CURVE))
         for v in variants:
             for s, x in out["variants"][v]["shape"].items():
-                print(f"{v:10s}{s:2s}{x['total']:6.1f}{x['common']:8.1f}{x['speaker']:8.1f}{x['vowel']:7.1f}{x['speakerVowel']:6.1f}{x['rest']:6.1f}   " + " ".join(f"{c:+6.1f}" for c in x["curve"]))
+                print(f"{v:10s}{s:2s}{x['heard']:6.2f}{x['total']:6.1f}{x['common']:8.1f}{x['speaker']:8.1f}{x['vowel']:7.1f}{x['speakerVowel']:6.1f}{x['rest']:6.1f}   " + " ".join(f"{c:+6.1f}" for c in x["curve"]))
+        print("\nnasals (minus real, dB), fricatives (minus real, dB), clicks (/s)")
+        print(f"{'':12s}{'n.lvl':>7s}{'n.h2':>7s}{'beside':>7s} | {'fr.all':>7s}{'fr>5.5k':>8s} | {'extra4k':>8s}{'closure':>8s}")
+        for v in variants:
+            c = out["variants"][v]
+            for s in SEXES:
+                ns = c.get("nasals", {}).get(s, {})
+                fr = c.get("fricative", {}).get(s, {})
+                ck = c.get("clicks", {}).get(s, {})
+                print(
+                    f"{v:10s}{s:2s}"
+                    f"{ns.get('level', float('nan')):+7.1f}{ns.get('nasal', float('nan')):+7.1f}{ns.get('beside', float('nan')):+7.1f} | "
+                    f"{fr.get('all', float('nan')):+7.1f}{fr.get('hf', float('nan')):+8.1f} | "
+                    f"{ck.get('extra4k', float('nan')):8.2f}{ck.get('closureClicks', float('nan')):8.2f}"
+                )
         print("\nharmonics above what lies between them, render minus recording (dB), in bands from (Hz) " + " ".join(f"{lo}" for lo, _ in pairwise(EDGES)) + " | h2")
         for v in variants:
             for s in SEXES:
