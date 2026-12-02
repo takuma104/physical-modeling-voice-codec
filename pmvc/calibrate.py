@@ -130,11 +130,21 @@ def mixed(fitted: dict[str, float], w: float) -> dict[str, float]:
 
 def make_voice(track: dict[str, Any], s: dict[str, float] | None) -> pmvc_engine.Voice:
     """A voice for a control track, under these settings (None: the track's own, which are
-    CHIMERA's unless its `source`, `noise`, `glottis`, `airway`, `nose`, `larynx` and `form` say otherwise)."""
+    CHIMERA's unless its `source`, `noise`, `glottis`, `airway`, `nose`, `larynx`, `form`,
+    `oversample` and `topology` say otherwise)."""
     source = dict(track["source"])
     if s:
         source.update({k: s[k] for k in SOURCE if k in s})
-    v = pmvc_engine.Voice(json.dumps(track["body"]), json.dumps(source), track["keys"], track["rate"], track.get("speed", 6.0))
+    topo = json.dumps(track["topology"]) if track.get("topology") else None
+    v = pmvc_engine.Voice(
+        json.dumps(track["body"]),
+        json.dumps(source),
+        track["keys"],
+        track["rate"],
+        track.get("speed", 6.0),
+        track.get("oversample"),
+        topo,
+    )
     gains = (s["noiseGlottis"], s["noiseConstriction"], s["noiseTeeth"]) if s else track.get("noise")
     if gains:
         g = v.noise_gains

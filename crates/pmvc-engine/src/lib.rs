@@ -30,9 +30,15 @@ impl Voice {
     /// `rate`: frames per second. `speed`: how many times faster than their natural rate the
     /// articulators follow the track.
     #[new]
-    #[pyo3(signature = (body, source, keys, rate=100.0, speed=6.0))]
-    fn new(body: &str, source: &str, keys: Vec<String>, rate: f64, speed: f64) -> PyResult<Self> {
-        Ok(Voice { p: Player::new(body, source, &keys, rate, speed).map_err(bad)? })
+    #[pyo3(signature = (body, source, keys, rate=100.0, speed=6.0, oversample=None, topology=None))]
+    fn new(body: &str, source: &str, keys: Vec<String>, rate: f64, speed: f64, oversample: Option<usize>, topology: Option<&str>) -> PyResult<Self> {
+        Ok(Voice { p: Player::new_with_config(body, source, &keys, rate, speed, oversample, topology).map_err(bad)? })
+    }
+
+    /// Build a voice directly from a track header JSON (same path as pmvc-wasm).
+    #[staticmethod]
+    fn of_track(header: &str) -> PyResult<Self> {
+        Ok(Voice { p: Player::of_track(header).map_err(bad)? })
     }
 
     /// A copy with the same physical state, to continue differently.
@@ -76,6 +82,71 @@ impl Voice {
             }
         });
         (out.into_pyarray(py), narrow.into_pyarray(py))
+    }
+
+    /// Render `frames` hops of `hop` samples while recording each frame's exact post-dynamics
+    /// acoustic area function and source state (for differentiable TLM calibration).
+    /// Returns `(audio, ph_areas, or_areas, ph_len, or_len, velum, f0, voicing)`.
+    #[allow(clippy::type_complexity)]
+    fn render_trace<'py>(
+        &mut self,
+        py: Python<'py>,
+        frames: usize,
+        hop: usize,
+    ) -> PyResult<(
+        Bound<'py, PyArray1<f32>>,
+        Bound<'py, PyArray2<f64>>,
+        Bound<'py, PyArray2<f64>>,
+        Bound<'py, PyArray1<f64>>,
+        Bound<'py, PyArray1<f64>>,
+        Bound<'py, PyArray1<f64>>,
+        Bound<'py, PyArray1<f64>>,
+        Bound<'py, PyArray1<f64>>,
+    )> {
+        let n_ph = self.p.v.airway.n_ph;
+        let n_or = self.p.v.airway.n_or;
+        let mut out = vec![0f32; frames * hop];
+        let mut ph_all = vec![0f64; frames * n_ph];
+        let mut or_all = vec![0f64; frames * n_or];
+        let mut ph_len = vec![0f64; frames];
+        let mut or_len = vec![0f64; frames];
+        let mut velum = vec![0f64; frames];
+        let mut f0 = vec![0f64; frames];
+        let mut voicing = vec![0f64; frames];
+        let p = &mut self.p;
+        py.allow_threads(|| {
+            for f in 0..frames {
+                p.render(&mut out[f * hop..(f + 1) * hop]);
+                let (pa, oa, pl, ol, vel, fp, vc) = p.areas();
+                ph_all[f * n_ph..(f + 1) * n_ph].copy_from_slice(&pa);
+                or_all[f * n_or..(f + 1) * n_or].copy_from_slice(&oa);
+                ph_len[f] = pl;
+                or_len[f] = ol;
+                velum[f] = vel;
+                f0[f] = fp;
+                voicing[f] = vc;
+            }
+        });
+        let ph_arr = numpy::ndarray::Array2::from_shape_vec((frames, n_ph), ph_all).map_err(|e| bad(e.to_string()))?.into_pyarray(py);
+        let or_arr = numpy::ndarray::Array2::from_shape_vec((frames, n_or), or_all).map_err(|e| bad(e.to_string()))?.into_pyarray(py);
+        Ok((
+            out.into_pyarray(py),
+            ph_arr,
+            or_arr,
+            ph_len.into_pyarray(py),
+            or_len.into_pyarray(py),
+            velum.into_pyarray(py),
+            f0.into_pyarray(py),
+            voicing.into_pyarray(py),
+        ))
+    }
+
+    /// Current acoustic area function `(ph_areas, or_areas, ph_len, or_len, velum, f0, voicing)`.
+    #[getter]
+    #[allow(clippy::type_complexity)]
+    fn areas<'py>(&self, py: Python<'py>) -> (Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>, f64, f64, f64, f64, f64) {
+        let (pa, oa, pl, ol, vel, f0, vc) = self.p.areas();
+        (pa.into_pyarray(py), oa.into_pyarray(py), pl, ol, vel, f0, vc)
     }
 
     /// Voice source settings (a JSON object, as in the constructor), applied now.

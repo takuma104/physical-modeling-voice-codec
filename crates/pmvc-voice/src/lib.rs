@@ -14,6 +14,8 @@ use chimera::control::articulators::ARTIC_SPECS;
 use chimera::control::score::{ControlKey, Gesture, Targets};
 use chimera::math::PI;
 use chimera::phonetics::english::EnglishG2P;
+use chimera::sources::glottis::GlottisPulseMode;
+use chimera::voice::human_airway::{AirwayConfig, MAX_TRACT_MODES};
 use chimera::voice::human_voice::{HumanVoice, SourcePatch, oversample_for};
 
 /// The output rate (Hz), as every CHIMERA render.
@@ -54,18 +56,90 @@ pub fn body_of(s: &str) -> Said<(BodyMix, HumanBody)> {
     Ok((mix, body))
 }
 
+/// What a control track column drives: one of CHIMERA's 22 keys, or a V2 dynamic extension
+/// applied at each control-step boundary without changing CHIMERA's wire format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrackCol {
+    Chimera(ControlKey),
+    OpenQuotient,
+    Skew,
+    ReturnFa,
+    Chink,
+    TractLen,
+    TractMode(usize),
+}
+
+impl TrackCol {
+    fn from_name(name: &str) -> Option<Self> {
+        if let Some(k) = ControlKey::from_name(name) {
+            return Some(TrackCol::Chimera(k));
+        }
+        if let Some(rest) = name.strip_prefix("tractMode") {
+            let m: usize = rest.parse().ok()?;
+            if m < MAX_TRACT_MODES {
+                return Some(TrackCol::TractMode(m));
+            }
+            return None;
+        }
+        match name {
+            "openQuotient" => Some(TrackCol::OpenQuotient),
+            "skew" => Some(TrackCol::Skew),
+            "returnFa" => Some(TrackCol::ReturnFa),
+            "chink" => Some(TrackCol::Chink),
+            "tractLen" => Some(TrackCol::TractLen),
+            _ => None,
+        }
+    }
+}
+
+fn topology_of(s: Option<&str>) -> Said<AirwayConfig> {
+    let Some(raw) = s.map(str::trim).filter(|t| !t.is_empty() && *t != "{}" && *t != "null") else {
+        return Ok(AirwayConfig::default());
+    };
+    let v: serde_json::Value = serde_json::from_str(raw).map_err(bad)?;
+    let obj = v.as_object().ok_or_else(|| bad("topology: a JSON object is needed"))?;
+    let mut cfg = AirwayConfig::default();
+    for (k, x) in obj {
+        match k.as_str() {
+            "bilateralFossae" => cfg.bilateral_fossae = x.as_bool().ok_or_else(|| bad("bilateralFossae: a boolean is needed"))?,
+            "vallecula" => cfg.vallecula = x.as_bool().ok_or_else(|| bad("vallecula: a boolean is needed"))?,
+            "nSinuses" => {
+                let n = x.as_u64().ok_or_else(|| bad("nSinuses: an integer 1..=3 is needed"))? as usize;
+                if !(1..=3).contains(&n) {
+                    return Err(bad("nSinuses: between 1 and 3"));
+                }
+                cfg.n_sinuses = n;
+            }
+            "subglottalBronchi" => cfg.subglottal_bronchi = x.as_bool().ok_or_else(|| bad("subglottalBronchi: a boolean is needed"))?,
+            _ => return Err(bad(format!("unknown topology parameter {k:?}"))),
+        }
+    }
+    Ok(cfg)
+}
+
 #[derive(Clone)]
 pub struct Player {
     pub v: HumanVoice,
-    keys: Vec<ControlKey>,
+    cols: Vec<TrackCol>,
     /// how far ahead each key's target is read (s): an articulator trails its target by 2/ω
     lag: Vec<f64>,
     rate: f64,
     speed: f64,
     /// the piriform fossa's length (cm) and area (cm²) as set, for an adult man's body
     fossa: (f64, f64),
+    /// the right piriform fossa's length (cm) and area (cm²) when bilateral
+    fossa_right: (f64, f64),
+    /// the epiglottic vallecula's length (cm) and area (cm²) when present
+    vallecula: (f64, f64),
     /// the walls' second layer as set: its loss (1000 over its resistance) and its corner (Hz)
     layer: (f64, f64),
+    /// V2 extra dynamic columns (empty for V1 tracks, keeping the exact V1 render path)
+    extra_cols: Vec<(usize, TrackCol)>,
+    extra_data: Vec<f64>,
+    extra_n: usize,
+    has_tract_mode_col: bool,
+    mode_buf: [f64; MAX_TRACT_MODES],
+    out_samples: u64,
 }
 
 impl Player {
@@ -75,30 +149,105 @@ impl Player {
     /// `rate`: frames per second. `speed`: how many times faster than their natural rate the
     /// articulators follow the track.
     pub fn new(body: &str, source: &str, keys: &[String], rate: f64, speed: f64) -> Said<Self> {
+        Self::new_with_config(body, source, keys, rate, speed, None, None)
+    }
+
+    /// Like [`Player::new`], with optional `oversample` (default `oversample_for(FS)` = 2) and
+    /// `topology` JSON (`bilateralFossae`, `vallecula`, `nSinuses`, `subglottalBronchi`).
+    pub fn new_with_config(body: &str, source: &str, keys: &[String], rate: f64, speed: f64, oversample: Option<usize>, topology: Option<&str>) -> Said<Self> {
         let (mix, body) = body_of(body)?;
         let patch: SourcePatch = serde_json::from_str(source).map_err(bad)?;
+        let cfg = topology_of(topology)?;
+        let ov = match oversample {
+            Some(0) | None => oversample_for(FS),
+            Some(m) if (1..=8).contains(&m) => m,
+            Some(m) => return Err(bad(format!("oversample: {m} out of range 1..=8"))),
+        };
         chimera::init();
-        let mut v = HumanVoice::new(FS, body, oversample_for(FS));
+        let mut v = HumanVoice::with_config(FS, body, ov, cfg);
         let mut src = SourcePatch::f0(chimera::engine::default_f0(mix));
         src.merge(&patch);
         v.set_source(&src);
-        let keys: Vec<ControlKey> = keys.iter().map(|k| ControlKey::from_name(k).ok_or_else(|| bad(format!("unknown key {k:?}")))).collect::<Said<_>>()?;
-        let lag = keys
+        let cols: Vec<TrackCol> = keys.iter().map(|k| TrackCol::from_name(k).ok_or_else(|| bad(format!("unknown key {k:?}")))).collect::<Said<_>>()?;
+        let lag = cols
             .iter()
-            .map(|k| match k {
-                ControlKey::Artic(a) => 2.0 / (2.0 * PI * ARTIC_SPECS[a.index()].hz * speed),
-                ControlKey::Source(_) => 0.0,
+            .map(|c| match c {
+                TrackCol::Chimera(ControlKey::Artic(a)) => 2.0 / (2.0 * PI * ARTIC_SPECS[a.index()].hz * speed),
+                _ => 0.0,
             })
             .collect();
-        // the fossa as the engine builds it
-        let (k, t) = (body.scale, v.airway.fossa);
-        let fossa = (v.airway.net.tube_length[t.index] / k, v.airway.net.area[t.node(0)] / (k * k));
-        Ok(Player { v, keys, lag, rate, speed, fossa, layer: (0.0, 8000.0) })
+        let mut extra_cols = Vec::new();
+        let mut has_tract_mode_col = false;
+        for (idx, &c) in cols.iter().enumerate() {
+            if !matches!(c, TrackCol::Chimera(_)) {
+                extra_cols.push((idx, c));
+                if matches!(c, TrackCol::TractMode(_)) {
+                    has_tract_mode_col = true;
+                }
+            }
+        }
+        // the fossa(e) and vallecula as the engine builds them
+        let k = body.scale;
+        let tube_dims = |t: chimera::airway::network::Tube| (v.airway.net.tube_length[t.index] / k, v.airway.net.area[t.node(0)] / (k * k));
+        let fossa = tube_dims(v.airway.fossa);
+        let fossa_right = v.airway.fossa_right.map(tube_dims).unwrap_or((0.0, 0.0));
+        let vallecula = v.airway.vallecula.map(tube_dims).unwrap_or((0.0, 0.0));
+        Ok(Player {
+            v,
+            cols,
+            lag,
+            rate,
+            speed,
+            fossa,
+            fossa_right,
+            vallecula,
+            layer: (0.0, 8000.0),
+            extra_cols,
+            extra_data: Vec::new(),
+            extra_n: 0,
+            has_tract_mode_col,
+            mode_buf: [0.0; MAX_TRACT_MODES],
+            out_samples: 0,
+        })
     }
 
     /// The voice clock (s).
     pub fn clock(&self) -> f64 {
         self.v.clock
+    }
+
+    fn apply_extra(&mut self, t: f64) {
+        if self.extra_n == 0 || self.extra_cols.is_empty() {
+            return;
+        }
+        let stride = self.extra_cols.len();
+        let x = (t * self.rate).clamp(0.0, (self.extra_n - 1) as f64);
+        let i = x.floor() as usize;
+        let j = (i + 1).min(self.extra_n - 1);
+        let w = x - i as f64;
+        if self.has_tract_mode_col {
+            self.mode_buf = [0.0; MAX_TRACT_MODES];
+        }
+        for (e, &(_, kind)) in self.extra_cols.iter().enumerate() {
+            let v0 = self.extra_data[i * stride + e];
+            let v1 = self.extra_data[j * stride + e];
+            let val = v0 * (1.0 - w) + v1 * w;
+            if !val.is_finite() {
+                continue;
+            }
+            match kind {
+                TrackCol::OpenQuotient => self.v.glottis.params.open_quotient = val.clamp(0.25, 0.98),
+                TrackCol::Skew => self.v.glottis.params.skew = val.clamp(0.30, 0.90),
+                TrackCol::ReturnFa => self.v.glottis.params.return_fa_hz = val.clamp(150.0, 20000.0),
+                TrackCol::Chink => self.v.glottis.params.chink = val.max(0.0),
+                TrackCol::TractLen => self.v.airway.tract_len_scale = val.clamp(0.75, 1.35),
+                TrackCol::TractMode(m) => self.mode_buf[m] = val,
+                TrackCol::Chimera(_) => {}
+            }
+        }
+        if self.has_tract_mode_col {
+            self.v.airway.set_tract_modes(&self.mode_buf);
+        }
     }
 
     /// Follow `frames` (`n` rows, one a frame, of the keys' values, row after row) from frame
@@ -107,8 +256,8 @@ impl Player {
     pub fn set_track(&mut self, frames: &[f64], n: usize, first: usize) -> Said<()> {
         let cols = if n == 0 { 0 } else { frames.len() / n };
         let a = |i: usize, c: usize| frames[i * cols + c];
-        if cols != self.keys.len() || n == 0 || frames.len() != n * cols {
-            return Err(bad(format!("the track needs {} columns and at least one frame", self.keys.len())));
+        if cols != self.cols.len() || n == 0 || frames.len() != n * cols {
+            return Err(bad(format!("the track needs {} columns and at least one frame", self.cols.len())));
         }
         let hop = 1.0 / self.rate;
         let sample = |c: usize, t: f64| {
@@ -122,10 +271,12 @@ impl Player {
         for i in first.saturating_sub(1)..n {
             let t = i as f64 * hop;
             let mut tg = Targets::default();
-            for (c, k) in self.keys.iter().enumerate() {
-                let x = sample(c, t + self.lag[c]);
-                if x.is_finite() {
-                    tg.set(*k, x);
+            for (c, kind) in self.cols.iter().enumerate() {
+                if let TrackCol::Chimera(k) = kind {
+                    let x = sample(c, t + self.lag[c]);
+                    if x.is_finite() {
+                        tg.set(*k, x);
+                    }
                 }
             }
             self.v.schedule(&[Gesture::new(t, t, hop, hop, 100.0, tg).speed(self.speed)]);
@@ -133,13 +284,40 @@ impl Player {
         if self.v.score.dropped > 0 {
             return Err(bad("the track does not fit the gesture score"));
         }
+        if !self.extra_cols.is_empty() {
+            let stride = self.extra_cols.len();
+            self.extra_data.resize(n * stride, 0.0);
+            for i in 0..n {
+                for (e, &(c, _)) in self.extra_cols.iter().enumerate() {
+                    self.extra_data[i * stride + e] = a(i, c);
+                }
+            }
+            self.extra_n = n;
+            self.apply_extra(self.v.clock);
+        }
         Ok(())
     }
 
     /// The next samples, as many as `out` holds.
     pub fn render(&mut self, out: &mut [f32]) {
-        for block in out.chunks_mut(128) {
-            self.v.render(block);
+        if self.extra_cols.is_empty() {
+            for block in out.chunks_mut(128) {
+                self.v.render(block);
+            }
+            self.out_samples += out.len() as u64;
+            return;
+        }
+        // Block-size independent stepping aligned to HumanVoice's 64-sample control step.
+        let mut pos = 0;
+        while pos < out.len() {
+            let phase = (self.out_samples % 64) as usize;
+            if phase == 0 {
+                self.apply_extra(self.v.clock);
+            }
+            let take = (64 - phase).min(out.len() - pos);
+            self.v.render(&mut out[pos..pos + take]);
+            self.out_samples += take as u64;
+            pos += take;
         }
     }
 
@@ -161,16 +339,26 @@ impl Player {
         let obj = v.as_object().ok_or_else(|| bad("a JSON object is needed"))?;
         let g = &mut self.v.glottis.params;
         for (k, x) in obj {
+            if k == "pulseMode" {
+                g.pulse_mode = match x.as_str() {
+                    Some("v1") | Some("V1") => GlottisPulseMode::V1,
+                    Some("lf") | Some("LF") | Some("Lf") => GlottisPulseMode::Lf,
+                    _ => return Err(bad("pulseMode: \"v1\" or \"lf\" is needed")),
+                };
+                continue;
+            }
             let x = x.as_f64().ok_or_else(|| bad(format!("{k}: a number is needed")))?;
             match k.as_str() {
                 "openQuotient" => g.open_quotient = x,
                 "skew" => g.skew = x,
                 "closureSharpness" => g.closure_sharpness = x,
+                "returnFa" => g.return_fa_hz = x.max(0.0),
                 "amplitude" => g.amplitude = x,
                 "amplitudeScale" => g.amplitude *= x,
                 "chink" => g.chink = x,
                 "jitter" => g.jitter = x,
                 "shimmer" => g.shimmer = x,
+                "drift" => g.drift = x.max(0.0),
                 _ => return Err(bad(format!("unknown glottis parameter {k:?}"))),
             }
         }
@@ -180,7 +368,16 @@ impl Player {
     /// The glottis parameters `set_glottis` takes, as they are now (a JSON object).
     pub fn glottis(&self) -> String {
         let g = &self.v.glottis.params;
-        serde_json::json!({"openQuotient": g.open_quotient, "skew": g.skew, "closureSharpness": g.closure_sharpness, "amplitude": g.amplitude, "chink": g.chink, "jitter": g.jitter, "shimmer": g.shimmer}).to_string()
+        let mode = match g.pulse_mode {
+            GlottisPulseMode::V1 => "v1",
+            GlottisPulseMode::Lf => "lf",
+        };
+        serde_json::json!({
+            "pulseMode": mode, "returnFa": g.return_fa_hz,
+            "openQuotient": g.open_quotient, "skew": g.skew, "closureSharpness": g.closure_sharpness,
+            "amplitude": g.amplitude, "chink": g.chink, "jitter": g.jitter, "shimmer": g.shimmer, "drift": g.drift,
+        })
+        .to_string()
     }
 
     /// How fast a constriction of the tract may close and open, set directly: a JSON object with
@@ -202,19 +399,36 @@ impl Player {
     pub fn set_airway(&mut self, patch: &str) -> Said<()> {
         let v: serde_json::Value = serde_json::from_str(patch).map_err(bad)?;
         let obj = v.as_object().ok_or_else(|| bad("a JSON object is needed"))?;
-        let a = &mut self.v.airway;
         for (k, x) in obj {
             let x = x.as_f64().ok_or_else(|| bad(format!("{k}: a number is needed")))?;
             match k.as_str() {
-                "maxAreaRate" => a.max_area_rate = x,
-                "areaRateGain" => a.area_rate_gain = x,
-                "sealRate" => a.seal_rate = x,
-                "sealLo" => a.seal_lo = x,
-                "sealHi" => a.seal_hi = x,
-                "sealEase" => a.seal_ease = x,
-                "volumeSource" => a.net.enable_volume_source = x != 0.0,
-                "closedArea" => a.net.closed_area = x,
-                "noiseDraws" => a.net.noise_draws = x as usize,
+                "maxAreaRate" => self.v.airway.max_area_rate = x,
+                "areaRateGain" => self.v.airway.area_rate_gain = x,
+                "sealRate" => self.v.airway.seal_rate = x,
+                "sealLo" => self.v.airway.seal_lo = x,
+                "sealHi" => self.v.airway.seal_hi = x,
+                "sealEase" => self.v.airway.seal_ease = x,
+                "volumeSource" => self.v.airway.net.enable_volume_source = x != 0.0,
+                "closedArea" => self.v.airway.net.closed_area = x,
+                "noiseDraws" => self.v.airway.net.noise_draws = x as usize,
+                "boundaryPoles" => {
+                    let p = x as usize;
+                    if !matches!(p, 0 | 2 | 3) {
+                        return Err(bad("boundaryPoles: 0, 2, or 3 is needed"));
+                    }
+                    self.v.airway.net.boundary_poles = p;
+                }
+                "thermalScale" => self.v.airway.net.thermal_scale = x.max(0.0),
+                "scoreF0Glide" => self.v.score_f0_glide = x.max(0.002),
+                "modeGateLo" => self.v.airway.mode_gate_lo = x.max(0.0),
+                "modeGateHi" => self.v.airway.mode_gate_hi = x.max(1e-4),
+                "modeClamp" => self.v.airway.mode_clamp = x.max(0.05),
+                "glottisLp" => self.v.airway.noise_bands.glottis.0 = x.max(100.0),
+                "glottisHp" => self.v.airway.noise_bands.glottis.1 = x.max(20.0),
+                "constrictionLp" => self.v.airway.noise_bands.constriction.0 = x.max(100.0),
+                "constrictionHp" => self.v.airway.noise_bands.constriction.1 = x.max(20.0),
+                "teethLp" => self.v.airway.noise_bands.teeth.0 = x.max(100.0),
+                "teethHp" => self.v.airway.noise_bands.teeth.1 = x.max(20.0),
                 _ => return Err(bad(format!("unknown airway parameter {k:?}"))),
             }
         }
@@ -301,37 +515,111 @@ impl Player {
         if obj.contains_key("profile") || length.is_some() {
             a.net.set_tube_targets(t, &areas, length, None);
         }
-        if let Some(x) = number("sinus")? {
-            // the sinus's port is the second branch the engine adds after the velum's
-            a.net.set_port_area(a.velum_port + 2, x * k * k);
+        if let Some(x) = number("viscous")? {
+            if !(x > 0.0) {
+                return Err(bad("viscous: a positive number is needed"));
+            }
+            a.net.set_tube_viscous(t, x);
         }
-        if let Some(x) = number("sinusVolume")? {
-            // the sinus is the node the engine adds after the lungs': one section, whose area times its length is the volume
-            let node = a.lungs + 1;
-            a.net.set_node_area_target(node, x * k * k * k / a.net.dx[node]);
+        if let Some(x) = number("perimeter")? {
+            if !(x > 0.0) {
+                return Err(bad("perimeter: a positive number is needed"));
+            }
+            a.net.set_tube_perimeter(t, x);
+        }
+        if let Some(x) = number("wallRadiation")? {
+            if x < 0.0 {
+                return Err(bad("wallRadiation: a non-negative number is needed"));
+            }
+            a.net.set_tube_wall_radiation(t, x);
+        }
+        if obj.contains_key("wallMass") || obj.contains_key("wallResistance") || obj.contains_key("wallStiffness") {
+            let mut w = a.net.tube_wall(t);
+            if let Some(x) = number("wallMass")? {
+                w.mass = x.max(0.05);
+            }
+            if let Some(x) = number("wallResistance")? {
+                w.resistance = x.max(10.0);
+            }
+            if let Some(x) = number("wallStiffness")? {
+                w.stiffness = x.max(1e3);
+            }
+            a.net.set_tube_wall(t, w);
+        }
+        for (idx, (ka, kv)) in [("sinus", "sinusVolume"), ("sinus2", "sinus2Volume"), ("sinus3", "sinus3Volume")].iter().enumerate() {
+            if let Some(x) = number(ka)? {
+                let port = *a.sinus_ports.get(idx).ok_or_else(|| bad(format!("{ka}: topology only has {} sinus(es)", a.sinus_ports.len())))?;
+                a.net.set_port_area(port, x * k * k);
+            }
+            if let Some(x) = number(kv)? {
+                let node = *a.sinus_nodes.get(idx).ok_or_else(|| bad(format!("{kv}: topology only has {} sinus(es)", a.sinus_nodes.len())))?;
+                a.net.set_node_area_target(node, x * k * k * k / a.net.dx[node]);
+            }
+        }
+        for key in obj.keys() {
+            if !matches!(
+                key.as_str(),
+                "profile" | "length" | "viscous" | "perimeter" | "wallRadiation" | "wallMass" | "wallResistance" | "wallStiffness" | "sinus" | "sinusVolume" | "sinus2" | "sinus2Volume" | "sinus3" | "sinus3Volume"
+            ) {
+                return Err(bad(format!("unknown nose parameter {key:?}")));
+            }
         }
         Ok(())
     }
 
     /// The nose as it is now (a JSON object): the nasal tube's areas (cm², for an adult man's
-    /// body, from the velum to the nostrils), its length (cm, likewise), the sinus's opening and volume.
+    /// body, from the velum to the nostrils), its length (cm, likewise), loss/wall parameters,
+    /// and sinus openings/volumes.
     pub fn nose(&self) -> String {
         let a = &self.v.airway;
         let (k, t) = (a.body.scale, a.nasal);
         let areas: Vec<f64> = (0..t.n).map(|i| a.net.area[t.node(i)] / (k * k)).collect();
-        let node = a.lungs + 1;
-        serde_json::json!({"areas": areas, "length": a.net.tube_length[t.index] / k, "sinus": a.net.port_area[a.velum_port + 2] / (k * k), "sinusVolume": a.net.area[node] * a.net.dx[node] / (k * k * k)}).to_string()
+        let node = a.sinus_nodes[0];
+        let port = a.sinus_ports[0];
+        let w = a.net.tube_wall(t);
+        serde_json::json!({
+            "areas": areas,
+            "length": a.net.tube_length[t.index] / k,
+            "viscous": a.net.tube_viscous(t),
+            "perimeter": a.net.tube_perimeter(t),
+            "wallRadiation": a.net.tube_wall_radiation(t),
+            "wallMass": w.mass,
+            "wallResistance": w.resistance,
+            "wallStiffness": w.stiffness,
+            "sinus": a.net.port_area[port] / (k * k),
+            "sinusVolume": a.net.area[node] * a.net.dx[node] / (k * k * k),
+            "nSinuses": a.sinus_nodes.len(),
+        })
+        .to_string()
     }
 
     /// The airway parameters `set_airway` takes, as they are now (a JSON object).
     pub fn airway(&self) -> String {
         let a = &self.v.airway;
+        let nb = a.noise_bands;
         serde_json::json!({
             "maxAreaRate": a.max_area_rate, "areaRateGain": a.area_rate_gain, "sealRate": a.seal_rate, "sealLo": a.seal_lo, "sealHi": a.seal_hi, "sealEase": a.seal_ease,
             "volumeSource": if a.net.enable_volume_source { 1.0 } else { 0.0 },
             "closedArea": a.net.closed_area,
+            "noiseDraws": a.net.noise_draws,
+            "boundaryPoles": a.net.boundary_poles,
+            "thermalScale": a.net.thermal_scale,
+            "scoreF0Glide": self.v.score_f0_glide,
+            "modeGateLo": a.mode_gate_lo,
+            "modeGateHi": a.mode_gate_hi,
+            "modeClamp": a.mode_clamp,
+            "glottisLp": nb.glottis.0, "glottisHp": nb.glottis.1,
+            "constrictionLp": nb.constriction.0, "constrictionHp": nb.constriction.1,
+            "teethLp": nb.teeth.0, "teethHp": nb.teeth.1,
         })
         .to_string()
+    }
+
+    /// Current acoustic area function `(ph_areas, or_areas, ph_len, or_len, velum_port)` (in cm² and cm)
+    /// plus `(f0_hz, voicing)` for differentiable TLM calibration.
+    pub fn areas(&self) -> (Vec<f64>, Vec<f64>, f64, f64, f64, f64, f64) {
+        let a = &self.v.airway;
+        (a.ph_areas.clone(), a.or_areas.clone(), a.ph_len, a.or_len, a.net.port_area[a.velum_port], self.v.glottis.f0_now, self.v.glottis.voicing)
     }
 
     /// What the voice is doing at this sample, for diagnosis: the glottal area (cm²) and the
@@ -420,7 +708,11 @@ impl Player {
             let logs: Option<Vec<f64>> = p.as_array().and_then(|l| l.iter().map(|x| x.as_f64().filter(|x| x.abs() <= 3.0)).collect());
             a.set_area_profile(&logs.ok_or_else(|| bad("profile: a list of logarithms of area ratios is needed, none beyond 3"))?);
         }
-        for (key, x) in obj.iter().filter(|(key, _)| key.as_str() != "profile") {
+        if let Some(m) = obj.get("tractModes") {
+            let vals: Option<Vec<f64>> = m.as_array().and_then(|l| l.iter().map(|x| x.as_f64().filter(|x| x.is_finite())).collect());
+            a.set_tract_modes(&vals.ok_or_else(|| bad("tractModes: a list of numbers is needed"))?);
+        }
+        for (key, x) in obj.iter().filter(|(key, _)| !matches!(key.as_str(), "profile" | "tractModes")) {
             let x = x.as_f64().ok_or_else(|| bad(format!("{key}: a number is needed")))?;
             if !(x > 0.0 || (key == "layerLoss" && x == 0.0)) {
                 return Err(bad(format!("{key}: a positive number is needed")));
@@ -430,6 +722,29 @@ impl Player {
                 "fossaLength" if x * k / (t.n as f64) < a.dx_stable => return Err(bad(format!("fossaLength: under {:.2} cm the fossa's sections are shorter than a time step allows", a.dx_stable * t.n as f64 / k))),
                 "fossaLength" => self.fossa.0 = x,
                 "fossaArea" => self.fossa.1 = x,
+                "fossaRightLength" => {
+                    let tr = a.fossa_right.ok_or_else(|| bad("fossaRightLength: bilateralFossae topology is not enabled"))?;
+                    if x * k / (tr.n as f64) < a.dx_stable {
+                        return Err(bad(format!("fossaRightLength: under {:.2} cm violates CFL", a.dx_stable * tr.n as f64 / k)));
+                    }
+                    self.fossa_right.0 = x;
+                }
+                "fossaRightArea" => {
+                    a.fossa_right.ok_or_else(|| bad("fossaRightArea: bilateralFossae topology is not enabled"))?;
+                    self.fossa_right.1 = x;
+                }
+                "valleculaLength" => {
+                    let tv = a.vallecula.ok_or_else(|| bad("valleculaLength: vallecula topology is not enabled"))?;
+                    if x * k / (tv.n as f64) < a.dx_stable {
+                        return Err(bad(format!("valleculaLength: under {:.2} cm violates CFL", a.dx_stable * tv.n as f64 / k)));
+                    }
+                    self.vallecula.0 = x;
+                }
+                "valleculaArea" => {
+                    a.vallecula.ok_or_else(|| bad("valleculaArea: vallecula topology is not enabled"))?;
+                    self.vallecula.1 = x;
+                }
+                "tractLenScale" => a.tract_len_scale = x.clamp(0.75, 1.35),
                 "pharynxAlpha" => law.pharynx.0 = x,
                 "pharynxBeta" => law.pharynx.1 = x,
                 "oralAlpha" => law.oral.0 = x,
@@ -449,6 +764,16 @@ impl Player {
         if obj.contains_key("fossaLength") || obj.contains_key("fossaArea") {
             a.net.set_tube_targets(t, &vec![self.fossa.1 * k * k; t.n], Some(self.fossa.0 * k), None);
         }
+        if (obj.contains_key("fossaRightLength") || obj.contains_key("fossaRightArea"))
+            && let Some(tr) = a.fossa_right
+        {
+            a.net.set_tube_targets(tr, &vec![self.fossa_right.1 * k * k; tr.n], Some(self.fossa_right.0 * k), None);
+        }
+        if (obj.contains_key("valleculaLength") || obj.contains_key("valleculaArea"))
+            && let Some(tv) = a.vallecula
+        {
+            a.net.set_tube_targets(tv, &vec![self.vallecula.1 * k * k; tv.n], Some(self.vallecula.0 * k), None);
+        }
         Ok(())
     }
 
@@ -458,6 +783,9 @@ impl Player {
         let law = a.tract.area_law;
         serde_json::json!({
             "fossaLength": self.fossa.0, "fossaArea": self.fossa.1,
+            "fossaRightLength": self.fossa_right.0, "fossaRightArea": self.fossa_right.1,
+            "valleculaLength": self.vallecula.0, "valleculaArea": self.vallecula.1,
+            "tractLenScale": a.tract_len_scale,
             "pharynxAlpha": law.pharynx.0, "pharynxBeta": law.pharynx.1, "oralAlpha": law.oral.0, "oralBeta": law.oral.1, "frontAlpha": law.front.0, "frontBeta": law.front.1,
             "viscous": a.net.viscous_scale, "viscousHz": a.net.viscous_omega / (2.0 * PI),
             "layerLoss": self.layer.0, "layerCorner": self.layer.1, "profile": a.area_profile(),
@@ -487,7 +815,9 @@ impl Player {
         let source = t.get("source").ok_or_else(|| bad("the track has no source"))?.to_string();
         let rate = t.get("rate").and_then(|x| x.as_f64()).unwrap_or(100.0);
         let speed = t.get("speed").and_then(|x| x.as_f64()).unwrap_or(6.0);
-        let mut p = Player::new(&body, &source, &keys, rate, speed)?;
+        let oversample = t.get("oversample").and_then(|x| x.as_u64()).map(|x| x as usize);
+        let topology = part("topology");
+        let mut p = Player::new_with_config(&body, &source, &keys, rate, speed, oversample, topology.as_deref())?;
         if let Some(gains) = t.get("noise").and_then(|x| x.as_array()) {
             let g: Vec<f64> = gains.iter().filter_map(|x| x.as_f64()).collect();
             if g.len() != 3 {

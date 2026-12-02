@@ -68,6 +68,8 @@ LABELS: dict[str, str] = {
     "voice-c": "ⓖ 全員に共通の声の設定（制御は V1 のまま）",
     "voice-o": "ⓗ 話者ごとの声の設定（制御は V1 のまま）",
     "reach-o": "ⓘ ⓗ + 母音の中だけ制御を探索",
+    "mp-stat": "ⓙ Max-Physics 物理改良 + 話者静的解剖学（制御は V1）",
+    "mp-full": "ⓚ ⓙ + 動的 LF 声門・閉鎖保護付き声道モード（未知文）",
 }
 # the forms of `--forms`' lines, in their order, and those heard on the cards
 FORMS: tuple[str, ...] = ("form-a", "form-b", "form-c")
@@ -75,12 +77,12 @@ HEARD_FORMS: tuple[str, ...] = ("form-a",)
 # the steps of the ladder heard on the cards
 HEARD_STEPS: tuple[str, ...] = ("S", "S+envR", "slow")
 # the searched renders (`pmvc.reach`'s and `pmvc.form --shapes`' variants), as `--reached` names them
-REACHED: tuple[str, ...] = ("shape", "reach-a", "reach-as", "voice-c", "voice-o", "reach-o")
+REACHED: tuple[str, ...] = ("shape", "reach-a", "reach-as", "voice-c", "voice-o", "reach-o", "mp-stat", "mp-full")
 ROWS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("基準", ("R", "S", "S+envR")),
     ("フレームごとの補正を 0.1 秒の移動平均でならしたもの（上限にかなり近いと確認済み）", ("slow",)),
-    ("前回までに聞いたもの", ("form-a", "shape", "reach-a", "reach-as")),
-    ("今回（エンジンをそのまま鳴らした音。補正は掛けていません）", ("voice-c", "voice-o", "reach-o")),
+    ("前回までに聞いたもの", ("form-a", "shape", "reach-a", "reach-as", "voice-c", "voice-o", "reach-o")),
+    ("今回（Max-Physics 物理改良エンジン・後処理 EQ なし、すべて話者フィットに未使用の未知文）", ("mp-stat", "mp-full")),
 )
 # V1's values of the settings a form is fitted in (`pmvc.form`'s `--from`)
 START: dict[str, str] = {
@@ -98,25 +100,16 @@ STEPS: tuple[tuple[str, str, str], ...] = (
     ("S+envR", "フレームごとに合わせる", "制御列が録音をフレームごとに追う（上限）"),
 )
 
-NOW_TEXT = """<p>前回（3 回め）の試聴の結果は次のとおりでした。</p>
+NOW_TEXT = """<p>新プラン（<code>docs/plans/v2_engine_plan_gemini.md</code>）の Phase 1〜2（耳合わせ①）の試聴です。計算量を一旦度外視した <b>Max-Physics 物理改良 CHIMERA エンジン</b>（192 kHz 4× オーバーサンプリング、C² 滑らかな LF 帰還相声門、3-pole Foster √ω 粘性＋熱境界層損失、左右独立梨状窩＋喉頭蓋谷＋気管支分岐、低損失鼻腔、広帯域摩擦雑音、閉鎖保護付き動的声道モード）だけで、後処理 EQ なしに実録音へどこまで迫れるかを確かめます。</p>
 <ul>
-<li>ⓕ（話者の声道の形 + 制御の探索）は V1 や ⓐ より録音に近く、4 文のうち 3 文は V1 と上限の中間あたり。jvs097_080 は上限に近いが、方向がほかと違い、高域が過剰かもしれない。</li>
-<li>ⓕ の副作用: jvs093_099 の「なく」「だった」が舌足らず。jvs097_080 の「31年」の後ろで椅子が軋むような音、「版」で唇が震えるような音。ほかはほぼ無し。</li>
-<li>ⓓ（形だけ）・ⓔ（制御だけ）・ⓕ の差はごく小さく、ⓔ と ⓕ はほぼ同じ、ⓓ が少し悪い。</li>
+<li><b>ⓙ（Max-Physics + 話者静的解剖学）</b>: 各話者の別文 4 本から話者固有の純物理パラメータ（声道面積プロファイル、左右梨状窩・喉頭蓋谷、声道長比、基準 LF 声門）を推定し、カードの未知文を V1 の制御列のまま鳴らしたもの。</li>
+<li><b>ⓚ（ⓙ + 動的 LF 声門・閉鎖保護付き声道モード）</b>: 話者静的解剖学を完全に凍結したまま、未知文の母音包絡に合わせて滑らかな音節速度の LF 声門（120 ms ノット）と閉鎖保護付き声道モード（60 ms ノット）を Space-Mapping 逆最適化して実 192 kHz 時間領域 FDTD で鳴らしたもの。</li>
 </ul>
-<p>つまり、エンジンの共鳴そのものを動かす変更は聞こえます（同じくらいの数字でも、補正カーブを掛けるだけの ④ はほとんど聞こえませんでした）。そこで今回は、副作用の原因を直し、学習をやり直さずに使える部分を切り出しました。</p>
+<p>聞いていただきたい点（耳合わせ①）:</p>
 <ul>
-<li><b>副作用の原因。</b>探索が、閉鎖のある子音（「年版」の ん・ば など）で唇や舌の閉じをわずかに開けて細いすき間を作っていました（軋みと唇の震え）。また、母音の間じゅう舌先を持ち上げていました（舌足らず）。探索を「母音の中だけ動かす」「口の中のいちばん狭い所を元より細くしない」「舌先は動かさない」ように直しました。</li>
-<li><b>声の設定（時間で変わらない部分）を、制御列はそのままで当てはめる方式にしました。</b>声道の形（12 か所）に、声門の閉じ方、開放率、喉頭の上の管の長さを加えた 15 個です。まず、テストに入っていない 24 話者で男女それぞれに共通の設定を決め（ⓖ）、その上に話者ごとの設定を、その話者の 3 文から決めます（ⓗ）。どちらもエンコーダの出力（V1 の制御列）をそのまま使うので、学習のやり直しは要りません。高域が過剰だった話者には、声源の明るさを話者ごとに合わせることで対処しています。</li>
-<li><b>ⓘ</b> は、ⓗ の声で、母音の中だけ制御列を録音に合わせて探索したものです。これを使うには、エンコーダの学習をやり直す必要があります。</li>
-</ul>
-<p>聞いていただきたいのは次の点です。</p>
-<ul>
-<li>ⓗ は V1 や ⓐ より録音に近いですか。前回の ⓕ と比べてどうですか。jvs097_080 の「方向が違う・高域が過剰」な感じは、ⓗ や ⓘ で直っていますか。</li>
-<li>ⓘ では、前回の副作用（「なく」「だった」の舌足らず、「31年」の軋み、「版」の唇の震え）は消えていますか。新しい副作用はありますか。</li>
-<li>ⓗ と ⓘ の差は聞こえますか（聞こえなければ、制御列の学習のやり直しは後回しにできます）。ⓖ（全員に共通）と ⓗ（話者ごと）の差は聞こえますか。</li>
-</ul>
-<p>話者ごとの設定（ⓗ）を決めるのに使った 3 文のうち、カードの文と重なるのは jvs093_099 だけです。ほかの 3 枚は、設定を決めるのに使っていない文です。</p>"""
+<li>ⓚ は V1（S）や前回の ⓗ・ⓘ と比べて、どれだけ実録音（R）や ⑤ slow に近づいていますか。話者らしさ・華やかさ・鼻音の詰まり解消・摩擦音の明瞭さはどう聞こえますか。</li>
+<li>ⓙ と ⓚ の差（動的声門・声道モードの効果）ははっきり聞こえますか。子音の舌足らず・軋み・不自然なクリックなどの副作用はありませんか。</li>
+</ul>"""
 LADDER_TEXT = """<p>前回（2 回め）の試聴で使った表です。「合成音 + 録音の包絡」（上限）は包絡のずれを一度に全部直しているので、どこまで直せば近づいて聞こえるのかを段階に分けました。①〜④は補正カーブを<b>平均だけ</b>で作ったもの（その発話自身のフレームは使わず、同性のほかの話者や同じ話者のほかの発話の平均）、⑤はフレームごとの補正を 0.1 秒の移動平均でならしたものです。</p>
 <p>試聴の結果は次のとおりでした。</p>
 <ul>
@@ -213,7 +206,7 @@ def cards(d: Path, variant: str, ladder: Path, forms: list[str], reached: dict[s
 def cards_table(d: Path, errors: dict[str, dict[str, list[tuple[float, float]]]]) -> str:
     """The envelope's error of the cards' own clips, a row a kind; and under it what the
     voices do to all test sentences with V1's tracks (`pmvc.bench`'s bench_voice.json)."""
-    order = ("S", "form-a", "shape", "reach-a", "reach-as", "voice-c", "voice-o", "reach-o", "slow", "S+envR")
+    order = ("S", "form-a", "shape", "reach-a", "reach-as", "voice-c", "voice-o", "reach-o", "mp-stat", "mp-full", "slow", "S+envR")
     body = "".join(
         f'<tr><th>{esc(LABELS[k])}</th>' + "".join(f'<td class="num">{pair({s: float(np.mean([e[i] for e in errors[k][s]])) for s in SEXES}, "{:.1f}")}</td>' for i in (0, 1)) + "</tr>"
         for k in order if k in errors and all(s in errors[k] for s in SEXES)
@@ -243,6 +236,40 @@ def cards_table(d: Path, errors: dict[str, dict[str, list[tuple[float, float]]]]
         out += f"""<div class="scroll"><table>
 <caption>テストの 8 話者・{b["clips"]} 文を、制御列は V1 のまま鳴らした値（<code>pmvc.bench</code>）。女性 / 男性。話者ごとの設定は各話者の 3 文から決めたもので、その 3 文もこの {b["clips"]} 文に含まれます。包絡のずれは母音での録音との差（dB、rms、重みなし）で、「うち残り」はフレームごとに変わる部分。類似度は WavLM の本人とのコサイン類似度、本人率は登録した 100 話者の中で本人が最も近かった割合（UniSpeech-SAT）。Whisper は large-v3-turbo の誤り率、音声記号は録音の音声記号との不一致（別の話者の録音どうしでは 35 / 29%）。NISQA は参考です。</caption>
 <thead><tr><th>音</th><th>包絡のずれ</th><th>うち残り</th><th>類似度</th><th>本人率 %</th><th>NISQA 品質</th><th>NISQA 自然さ</th><th>Whisper %</th><th>音声記号 %</th></tr></thead><tbody>{"".join(row(k) for k in names if k in v)}</tbody></table></div>"""
+    p2 = d / "bench_phase2.json"
+    if p2.exists():
+        b2 = json.loads(p2.read_text())
+        v2 = b2["variants"]
+        names2 = {
+            "real": "実録音",
+            "encv2": "合成音（V1）",
+            "encv2_o": "ⓗ 前回・話者ごとの声の設定",
+            "mp_stat": "ⓙ Max-Physics + 話者静的解剖学",
+            "mp_full": "ⓚ Max-Physics + 静的解剖学 + 動的声門・声道モード",
+        }
+
+        def row2(k: str) -> str:
+            c = v2[k]
+            cells = [
+                pair({s: c["shape"][s]["heard"] for s in SEXES}, "{:.1f}") if "shape" in c and "heard" in c["shape"]["F"] else "–",
+                pair({s: c["shape"][s]["total"] for s in SEXES}, "{:.1f}") if "shape" in c else "–",
+                pair({s: c["shape"][s]["common"] for s in SEXES}, "{:.1f}") if "shape" in c else "–",
+                pair({s: c["wavlm"]["sexes"][s]["own"] for s in SEXES}, "{:.3f}") if "wavlm" in c else "–",
+                pair({s: 100 * c["wavlm"]["sexes"][s]["top1"] for s in SEXES}, "{:.0f}") if "wavlm" in c else "–",
+                pair({s: 100 * c["unispeech"]["sexes"][s]["top1"] for s in SEXES}, "{:.0f}") if "unispeech" in c else "–",
+                pair({s: c["nasals"][s]["level"] for s in SEXES}, "{:+.1f}") if "nasals" in c else "–",
+                pair({s: c["fricative"][s]["hf"] for s in SEXES}, "{:+.1f}") if "fricative" in c else "–",
+                pair({s: c["clicks"][s]["extra4k"] for s in SEXES}, "{:.2f}") if "clicks" in c else "–",
+                pair(c["quality"]["dry"]),
+                pair(c["natural"]["dry"]),
+                pair({s: 100 * c["judged"]["whisper"][s] for s in SEXES}, "{:.1f}") if "judged" in c else "–",
+                pair({s: 100 * c["judged"]["phones"][s] for s in SEXES}, "{:.1f}") if "judged" in c and "phones" in c["judged"] else "–",
+            ]
+            return f"<tr><th>{esc(names2[k])}</th>" + "".join(f'<td class="num">{x}</td>' for x in cells) + "</tr>"
+
+        out += f"""<div class="scroll"><table>
+<caption>Phase 2 検証ゲート（<code>pmvc.bench</code>、8 テスト話者・各未知 3 文＝計 {b2["clips"]} 文、すべて話者静的解剖学のフィットに未使用の文）。女性 / 男性。本人率 % は 100 話者登録からの top-1、鼻音レベル・摩擦音高域（&gt;5.5 kHz）は実録音との差（dB）、ex4k は 4 kHz 超クリック/秒、Whisper は large-v3-turbo 誤り率、音声記号は XLSR-53 不一致率。</caption>
+<thead><tr><th>音</th><th>ずれ(重み付)</th><th>ずれ(無重み)</th><th>共通</th><th>WavLM</th><th>本人W %</th><th>本人U %</th><th>鼻音 dB</th><th>摩擦高域 dB</th><th>ex4k/s</th><th>NISQA 品質</th><th>NISQA 自然さ</th><th>Whisper %</th><th>音声記号 %</th></tr></thead><tbody>{"".join(row2(k) for k in names2 if k in v2)}</tbody></table></div>"""
     return out
 
 
@@ -536,7 +563,7 @@ def build(d: Path, variant: str, ladder: Path, forms: list[str], reached: dict[s
     errors: dict[str, dict[str, list[tuple[float, float]]]] = {}
     form = form_section(d, forms)
     made = cards(d, variant, ladder, forms if form else [], reached, clips, errors)
-    body = f"""<section aria-labelledby="h-now"><h2 id="h-now">1. 話者ごとの声の設定と、副作用を直した制御の探索</h2>
+    body = f"""<section aria-labelledby="h-now"><h2 id="h-now">1. Max-Physics 物理改良エンジン（Phase 1〜2・耳合わせ①）</h2>
 {NOW_TEXT}
 {cards_table(d, errors)}
 {made}
